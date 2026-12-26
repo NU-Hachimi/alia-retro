@@ -1,0 +1,222 @@
+#include "video.h"
+
+#include <GLES3/gl3.h>
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace retro {
+
+namespace {
+
+GLuint hw_fbo;
+
+const char *kVertex = R"(#version 300 es
+layout(location = 0) in vec2 pos;
+layout(location = 1) in vec2 uv;
+out vec2 v_uv;
+void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }
+)";
+
+// Sharp bilinear: nearest inside each source pixel, a one-pixel-wide blend at the edges.
+// At a whole-number scale it is plain nearest.
+const char *kFragment = R"(#version 300 es
+precision highp float;
+uniform sampler2D tex;
+uniform vec2 size;     // texture size in texels
+uniform float scale;   // screen pixels per source pixel
+in vec2 v_uv;
+out vec4 color;
+void main() {
+    vec2 texel = v_uv * size;
+    vec2 f = fract(texel) - 0.5;
+    float r = 0.5 - 0.5 / max(scale, 1.0);
+    f = (f - clamp(f, -r, r)) * scale + 0.5;
+    color = vec4(texture(tex, (floor(texel) + f) / size).rgb, 1.0);
+}
+)";
+
+GLuint compile(GLenum type, const char *src, std::string &err) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(s, sizeof log, nullptr, log);
+        err = log;
+    }
+    return s;
+}
+
+}  // namespace
+
+uintptr_t Video::hw_framebuffer() { return hw_fbo; }
+
+retro_proc_address_t Video::hw_proc_address(const char *sym) {
+    return reinterpret_cast<retro_proc_address_t>(SDL_GL_GetProcAddress(sym));
+}
+
+std::string Video::init() {
+    std::string err;
+    GLuint vs = compile(GL_VERTEX_SHADER, kVertex, err);
+    GLuint fs = compile(GL_FRAGMENT_SHADER, kFragment, err);
+    if (!err.empty()) return "shader: " + err;
+    prog_ = glCreateProgram();
+    glAttachShader(prog_, vs);
+    glAttachShader(prog_, fs);
+    glLinkProgram(prog_);
+    GLint ok = 0;
+    glGetProgramiv(prog_, GL_LINK_STATUS, &ok);
+    if (!ok) return "shader: link failed";
+    u_tex_ = glGetUniformLocation(prog_, "tex");
+    u_size_ = glGetUniformLocation(prog_, "size");
+    u_scale_ = glGetUniformLocation(prog_, "scale");
+    glGenVertexArrays(1, &vao_);
+    glGenBuffers(1, &vbo_);
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferData(GL_ARRAY_BUFFER, 16 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void *>(2 * sizeof(float)));
+    glBindVertexArray(0);
+    glGenTextures(1, &tex_);
+    return "";
+}
+
+std::string Video::init_hw(const retro_hw_render_callback &cb, unsigned max_w, unsigned max_h) {
+    hw_ = true;
+    bottom_left_ = cb.bottom_left_origin;
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, max_w, max_h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    tex_w_ = max_w, tex_h_ = max_h;
+    glGenFramebuffers(1, &hw_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, hw_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_, 0);
+    if (cb.depth) {
+        GLuint rb;
+        glGenRenderbuffers(1, &rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, cb.stencil ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT24, max_w, max_h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, cb.stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT,
+                                  GL_RENDERBUFFER, rb);
+    }
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return st == GL_FRAMEBUFFER_COMPLETE ? "" : "GL: the core's FBO is incomplete";
+}
+
+void Video::ensure_texture(unsigned w, unsigned h, retro_pixel_format format) {
+    if (w <= tex_w_ && h <= tex_h_ && format == tex_format_) return;
+    // a new texture object: glTexStorage2D's are immutable
+    glDeleteTextures(1, &tex_);
+    glGenTextures(1, &tex_);
+    tex_w_ = std::max(w, tex_w_), tex_h_ = std::max(h, tex_h_);
+    tex_format_ = format;
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glTexStorage2D(GL_TEXTURE_2D, 1, format == RETRO_PIXEL_FORMAT_XRGB8888 ? GL_RGBA8 : GL_RGB565, tex_w_, tex_h_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (format == RETRO_PIXEL_FORMAT_XRGB8888) {  // 0xXXRRGGBB in memory is B, G, R, X
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+    }
+}
+
+void Video::frame(const Frame &f, retro_pixel_format format) {
+    if (f.dupe) return;
+    pic_w_ = f.w, pic_h_ = f.h;
+    if (f.hw) return;
+    ensure_texture(f.w, f.h, format == RETRO_PIXEL_FORMAT_0RGB1555 ? RETRO_PIXEL_FORMAT_RGB565 : format);
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    if (format == RETRO_PIXEL_FORMAT_XRGB8888) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, f.pitch / 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.w, f.h, GL_RGBA, GL_UNSIGNED_BYTE, f.data);
+    } else if (format == RETRO_PIXEL_FORMAT_RGB565) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, f.pitch / 2);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.w, f.h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, f.data);
+    } else {
+        convert_.resize(size_t(f.w) * f.h);
+        for (unsigned y = 0; y < f.h; y++) {
+            auto *row = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(f.data) + y * f.pitch);
+            for (unsigned x = 0; x < f.w; x++) {
+                uint16_t p = row[x];
+                convert_[y * f.w + x] = ((p & 0x7c00) << 1) | ((p & 0x03e0) << 1) | (p & 0x001f);
+            }
+        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.w, f.h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, convert_.data());
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
+void Video::present(int w, int h, float aspect, unsigned rotation) {
+    // A GPU core may have left any state behind: set everything this draw depends on.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, w, h);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!pic_w_) return;
+
+    // the picture's shape on screen: the core's aspect ratio, turned if the game is rotated
+    bool turned = rotation & 1;
+    float src_h = turned ? pic_w_ : pic_h_;
+    float a = aspect > 0 ? aspect : float(pic_w_) / pic_h_;
+    if (turned) a = 1 / a;
+    float dh = std::floor(h / src_h) * src_h;  // whole-number scale of the height
+    if (dh < 1 || dh * a > w) dh = std::min<float>(h, w / a);
+    float dw = std::round(dh * a);
+    dh = std::round(dh);
+    float x0 = (w - dw) / 2 / w * 2 - 1, x1 = -x0;
+    float y0 = (h - dh) / 2 / h * 2 - 1, y1 = -y0;
+
+    float u1 = float(pic_w_) / tex_w_, v1 = float(pic_h_) / tex_h_;
+    float vt = 0, vb = v1;  // texture v at the picture's top and bottom
+    if (hw_ && bottom_left_) std::swap(vt, vb);
+    // corners: bottom-left, bottom-right, top-left, top-right (triangle strip)
+    float uv[4][2] = {{0, vb}, {u1, vb}, {0, vt}, {u1, vt}};
+    // libretro's rotation is counter-clockwise: rotate which texture corner lands where
+    static const int order[4][4] = {{0, 1, 2, 3}, {2, 0, 3, 1}, {3, 2, 1, 0}, {1, 3, 0, 2}};
+    const int *o = order[rotation & 3];
+    float pos[4][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}};
+    float v[16];
+    for (int i = 0; i < 4; i++) {
+        v[i * 4 + 0] = pos[i][0], v[i * 4 + 1] = pos[i][1];
+        v[i * 4 + 2] = uv[o[i]][0], v[i * 4 + 3] = uv[o[i]][1];
+    }
+
+    glUseProgram(prog_);
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v, v);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glBindSampler(0, 0);
+    glUniform1i(u_tex_, 0);
+    glUniform2f(u_size_, tex_w_, tex_h_);
+    glUniform1f(u_scale_, dh / src_h);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+}
+
+}  // namespace retro
