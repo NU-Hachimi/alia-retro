@@ -1,6 +1,6 @@
 // alia-retro-bench: how fast a core runs a game on this machine, with no picture, no
 // sound device and no frame limit. Prints one line of key=value per run.
-//   alia-retro-bench --core X_libretro.so [--frames N] [--warmup N] [--opt k=v]...
+//   alia-retro-bench --core X_libretro.so [--frames N] [--warmup N (paced)] [--opt k=v]...
 //                    [--tap BUTTON@FRAME]... [--dump FILE.ppm] GAME
 #include <sys/resource.h>
 #include <time.h>
@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 #include "core.h"
@@ -31,6 +33,7 @@ static const char *button_names[] = {"b", "y", "select", "start", "up", "down", 
                                      "a", "x", "l", "r", "l2", "r2", "l3", "r3"};
 
 int main(int argc, char **argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // the result line survives a crash at exit
     std::string so, game, dump;
     bool list_options = false;
     int frames = 1800, warmup = 120;
@@ -113,7 +116,14 @@ int main(int argc, char **argv) {
         return (mask >> id) & 1;
     };
 
-    for (; frame < warmup; frame++) core.run();
+    // Warm-up at the game's own pace: PPSSPP boots on a thread, in wall time, and a
+    // game's intro waits for it; unpaced, the measured frames could all be before boot.
+    for (double next = now_ms(); frame < warmup; frame++) {
+        core.run();
+        next += 1000.0 / core.av.timing.fps;
+        double wait = next - now_ms();
+        if (wait > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(wait));
+    }
     video = dupes = samples = 0;
     std::vector<double> t(frames);
     double start = now_ms(), cpu_start = cpu_ms();

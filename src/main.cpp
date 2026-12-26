@@ -1,6 +1,6 @@
 // alia-retro: runs one game with one libretro core, full screen.
 //   alia-retro --core X_libretro.so [--system-dir DIR] [--save-dir DIR] [--opt key=value]...
-//              [--windowed] GAME
+//              [--scale fit|integer] [--windowed] GAME
 // In a cart (the handheld, or alia-runtime on a PC) everything else comes from the
 // platform: the window, the gamepad and its mapping, the sound, $ALIA_SAVE_DIR, and the
 // system's pause (SIGSTOP/SIGCONT) and exit (SIGTERM → SDL_EVENT_QUIT) (runtime.md).
@@ -37,6 +37,7 @@ int fail(const std::string &what) {
 
 int main(int argc, char **argv) {
     std::string so, game, save_dir;
+    bool integer = false;  // --scale integer: whole-number scale instead of filling the screen
     bool windowed = std::getenv("ALIA_CART_DIR") == nullptr;
     auto &core = retro::Core::get();
     for (int i = 1; i < argc; i++) {
@@ -50,6 +51,11 @@ int main(int argc, char **argv) {
         else if (a == "--save-dir") save_dir = next();
         else if (a == "--windowed") windowed = true;
         else if (a == "--fullscreen") windowed = false;
+        else if (a == "--scale") {
+            std::string v = next();
+            if (v != "fit" && v != "integer") return fail("--scale fit|integer");
+            integer = v == "integer";
+        }
         else if (a == "--opt") {
             std::string kv = next();
             auto eq = kv.find('=');
@@ -123,6 +129,14 @@ int main(int argc, char **argv) {
     double behind_ns = 0;
     bool running = true;
     uint64_t frames = 0, presents = 0, start = last;
+    // every 10 s, a line in the cart's log: how the game is really doing
+    struct {
+        uint64_t since, frames, presents, underruns;
+        double core_ms, core_max, q_min = 1e9;
+    } st{last, 0, 0, 0, 0, 0};
+    bool filled = false;  // the sound queue reached its target once, or 3 s went by
+    bool dry = false;     // the queue ran empty (an underrun: counted once per gap)
+    double core_ema = 0;  // ms per core frame, smoothed
     while (running && !quit_signal) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -142,7 +156,16 @@ int main(int argc, char **argv) {
         if (audio.ready()) {
             double target = std::max(32.0, 2.5 * 1000 / fps);
             double q = audio.queued_ms();
-            runs = q < target / 2 ? 2 : q < target ? 1 : 0;
+            if (q >= target || now - start > 3'000'000'000ull) filled = true;
+            if (filled) {
+                st.q_min = std::min(st.q_min, q);
+                if (q < 1 && !dry) st.underruns++;
+                dry = q < 1;
+            }
+            // Two frames to catch up only when the core has the time for them: a core that
+            // can't keep up anyway would just halve the screen's refresh.
+            bool spare = core_ema < 0.4 * 1000 / fps;
+            runs = q < target / 2 && spare ? 2 : q < target ? 1 : 0;
             audio.steer(target);
         } else {
             // after a pause (SIGSTOP) the gap is huge: don't try to catch up
@@ -150,8 +173,16 @@ int main(int argc, char **argv) {
             while (behind_ns >= 1e9 / fps && runs < 3) behind_ns -= 1e9 / fps, runs++;
         }
         last = now;
-        for (int i = 0; i < runs; i++) core.run();
+        for (int i = 0; i < runs; i++) {
+            uint64_t t0 = SDL_GetTicksNS();
+            core.run();
+            double ms = (SDL_GetTicksNS() - t0) / 1e6;
+            st.core_ms += ms;
+            st.core_max = std::max(st.core_max, ms);
+            core_ema = core_ema ? 0.9 * core_ema + 0.1 * ms : ms;
+        }
         frames += runs;
+        st.frames += runs;
 
         // Nothing to run and a swap that doesn't wait (no vsync: a hidden window, some
         // compositors): don't spin a core at 100%.
@@ -159,9 +190,18 @@ int main(int argc, char **argv) {
 
         int w, h;
         SDL_GetWindowSizeInPixels(win, &w, &h);
-        video.present(w, h, core.av.geometry.aspect_ratio, core.rotation);
+        video.present(w, h, core.av.geometry.aspect_ratio, core.rotation, integer);
         SDL_GL_SwapWindow(win);
         presents++;
+        st.presents++;
+        if (now - st.since >= 10'000'000'000ull) {
+            double secs = (now - st.since) / 1e9;
+            std::fprintf(stderr, "stats: %.2f fps (game %.2f), core %.2f ms avg %.2f max, screen %.1f Hz, "
+                         "sound queue min %.0f ms, %llu underruns\n",
+                         st.frames / secs, fps, st.frames ? st.core_ms / st.frames : 0.0, st.core_max,
+                         st.presents / secs, st.q_min < 1e9 ? st.q_min : 0.0, (unsigned long long)st.underruns);
+            st = {now, 0, 0, 0, 0, 0};
+        }
 
         if (now - last_flush > 5'000'000'000ull) {
             sram.flush();

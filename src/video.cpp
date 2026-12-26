@@ -25,13 +25,13 @@ const char *kFragment = R"(#version 300 es
 precision highp float;
 uniform sampler2D tex;
 uniform vec2 size;     // texture size in texels
-uniform float scale;   // screen pixels per source pixel
+uniform vec2 scale;    // screen pixels per source pixel, per axis
 in vec2 v_uv;
 out vec4 color;
 void main() {
     vec2 texel = v_uv * size;
     vec2 f = fract(texel) - 0.5;
-    float r = 0.5 - 0.5 / max(scale, 1.0);
+    vec2 r = 0.5 - 0.5 / max(scale, vec2(1.0));
     f = (f - clamp(f, -r, r)) * scale + 0.5;
     color = vec4(texture(tex, (floor(texel) + f) / size).rgb, 1.0);
 }
@@ -164,7 +164,7 @@ void Video::frame(const Frame &f, retro_pixel_format format) {
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
 
-void Video::present(int w, int h, float aspect, unsigned rotation) {
+void Video::present(int w, int h, float aspect, unsigned rotation, bool integer) {
     // A GPU core may have left any state behind: set everything this draw depends on.
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
@@ -183,8 +183,10 @@ void Video::present(int w, int h, float aspect, unsigned rotation) {
     float src_h = turned ? pic_w_ : pic_h_;
     float a = aspect > 0 ? aspect : float(pic_w_) / pic_h_;
     if (turned) a = 1 / a;
-    float dh = std::floor(h / src_h) * src_h;  // whole-number scale of the height
-    if (dh < 1 || dh * a > w) dh = std::min<float>(h, w / a);
+    // As large as the screen allows at the game's aspect ratio (sharp bilinear keeps the
+    // pixels crisp at any scale); or, asked for, the largest whole-number scale of the height.
+    float dh = std::min<float>(h, w / a);
+    if (integer && std::floor(dh / src_h) >= 1) dh = std::floor(dh / src_h) * src_h;
     float dw = std::round(dh * a);
     dh = std::round(dh);
     float x0 = (w - dw) / 2 / w * 2 - 1, x1 = -x0;
@@ -214,7 +216,8 @@ void Video::present(int w, int h, float aspect, unsigned rotation) {
     glBindSampler(0, 0);
     glUniform1i(u_tex_, 0);
     glUniform2f(u_size_, tex_w_, tex_h_);
-    glUniform1f(u_scale_, dh / src_h);
+    // texture x lands on the screen's y when the game is turned
+    glUniform2f(u_scale_, (turned ? dh : dw) / pic_w_, (turned ? dw : dh) / pic_h_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
 }

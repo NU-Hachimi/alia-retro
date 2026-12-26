@@ -29,6 +29,8 @@ public:
     std::string open(const std::string &so);
     std::string load_game(const std::string &path);
     void run() { run_(); }
+    // unload_game + deinit. A HW core's context_destroy comes first, as in RetroArch
+    // (PPSSPP deletes what context_destroy uses when it unloads).
     void close();
 
     // Front-end side callbacks; a null callback drops the data.

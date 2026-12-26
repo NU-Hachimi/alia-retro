@@ -21,7 +21,7 @@ public:
 
     void frame(const Frame &f, retro_pixel_format format);  // from the core's video callback
     // Draws the last picture into the window's w x h default framebuffer.
-    void present(int w, int h, float aspect, unsigned rotation);
+    void present(int w, int h, float aspect, unsigned rotation, bool integer = false);
 
     static uintptr_t hw_framebuffer();
     static retro_proc_address_t hw_proc_address(const char *sym);
