@@ -1,13 +1,16 @@
 #include "core.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 
 namespace retro {
 
@@ -82,11 +85,19 @@ std::string Core::load_game(const std::string &path) {
     retro_game_info gi{};
     gi.path = game_path_.c_str();
     if (!info.need_fullpath) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return "cannot read " + path;
-        game_data_.assign(std::istreambuf_iterator<char>(f), {});
-        gi.data = game_data_.data();
-        gi.size = game_data_.size();
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return "cannot read " + path + ": " + std::strerror(errno);
+        struct stat st {};
+        fstat(fd, &st);
+        map_size_ = st.st_size;
+        if (map_size_) {
+            map_ = mmap(nullptr, map_size_, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (map_ == MAP_FAILED) map_ = nullptr;
+        }
+        ::close(fd);
+        if (map_size_ && !map_) return "cannot map " + path + ": " + std::strerror(errno);
+        gi.data = map_;
+        gi.size = map_size_;
     }
     if (!load_game_(&gi)) return "the core refused the game";
     game_loaded_ = true;
@@ -100,6 +111,8 @@ void Core::close() {
     if (game_loaded_) unload_game_();
     game_loaded_ = false;
     deinit_();
+    if (map_) munmap(map_, map_size_);
+    map_ = nullptr;
     // Cores keep static state that doesn't survive a dlclose/dlopen cycle: leave it mapped.
 }
 

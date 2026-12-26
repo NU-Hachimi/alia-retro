@@ -81,7 +81,10 @@ private:
     std::map<std::string, std::string> values_;
     bool options_dirty_ = true;
     std::string game_path_;
-    std::vector<uint8_t> game_data_;
+    // the game file mapped, not read: a 512 MB NDS game would otherwise sit in memory twice
+    // (ours, and the core's own copy); pages the core never touches never load
+    void *map_ = nullptr;
+    size_t map_size_ = 0;
 
     void (*init_)() = nullptr;
     void (*deinit_)() = nullptr;
