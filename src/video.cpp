@@ -5,12 +5,55 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <vector>
 
 namespace retro {
 
 namespace {
 
 GLuint hw_fbo;
+
+// A GPU core's GL state, kept across our draw on its context. Some cores cache what they last
+// set and never look again (GLideN64: its last framebuffer still "bound", its picture went to
+// the window and our clear wiped it). RetroArch leaves the core's FBO bound; here everything
+// our draw touches goes back as it was, so the core sees its context untouched.
+struct GlState {
+    GLint draw_fb, read_fb, program, vao, array_buffer, active_tex, tex0, sampler0, viewport[4];
+    GLboolean color_mask[4], caps[5];
+    static constexpr GLenum cap_ids[5] = {GL_DEPTH_TEST, GL_STENCIL_TEST, GL_BLEND, GL_SCISSOR_TEST, GL_CULL_FACE};
+    void save() {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &active_tex);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+        glGetIntegerv(GL_SAMPLER_BINDING, &sampler0);
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glGetBooleanv(GL_COLOR_WRITEMASK, color_mask);
+        for (int i = 0; i < 5; i++) caps[i] = glIsEnabled(cap_ids[i]);
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, clear_f);
+    }
+    void restore() {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
+        glUseProgram(program);
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, array_buffer);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex0);
+        glBindSampler(0, sampler0);
+        glActiveTexture(active_tex);
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        glClearColor(clear_f[0], clear_f[1], clear_f[2], clear_f[3]);
+        glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
+        for (int i = 0; i < 5; i++) (caps[i] ? glEnable : glDisable)(cap_ids[i]);
+    }
+    GLfloat clear_f[4];
+};
 
 const char *kVertex = R"(#version 300 es
 layout(location = 0) in vec2 pos;
@@ -54,6 +97,26 @@ GLuint compile(GLenum type, const char *src, std::string &err) {
 }  // namespace
 
 uintptr_t Video::hw_framebuffer() { return hw_fbo; }
+
+bool Video::dump_hw(const char *path) {
+    if (!hw_ || !pic_w_) return false;
+    GlState st;
+    st.save();
+    std::vector<uint8_t> px(size_t(pic_w_) * pic_h_ * 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, hw_fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, pic_w_, pic_h_, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    st.restore();
+    FILE *f = std::fopen(path, "wb");
+    if (!f) return false;
+    std::fprintf(f, "P6\n%u %u\n255\n", pic_w_, pic_h_);
+    for (unsigned y = 0; y < pic_h_; y++) {
+        unsigned row = bottom_left_ ? pic_h_ - 1 - y : y;
+        for (unsigned x = 0; x < pic_w_; x++) std::fwrite(&px[(size_t(row) * pic_w_ + x) * 4], 1, 3, f);
+    }
+    std::fclose(f);
+    return true;
+}
 
 retro_proc_address_t Video::hw_proc_address(const char *sym) {
     return reinterpret_cast<retro_proc_address_t>(SDL_GL_GetProcAddress(sym));
@@ -110,7 +173,15 @@ std::string Video::init_hw(const retro_hw_render_callback &cb, unsigned max_w, u
                                   GL_RENDERBUFFER, rb);
     }
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    // The core starts on a context in GL's default state, as if it were its own: some take
+    // that for granted and only call GL when what they track changes (glsm in Mupen64Plus:
+    // our VBO still bound took its client-side vertex arrays, and the picture was black).
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
     return st == GL_FRAMEBUFFER_COMPLETE ? "" : "GL: the core's FBO is incomplete";
 }
 
@@ -165,6 +236,13 @@ void Video::frame(const Frame &f, retro_pixel_format format) {
 }
 
 void Video::present(int w, int h, float aspect, unsigned rotation, bool integer) {
+    GlState core_state;
+    if (hw_) core_state.save();
+    draw(w, h, aspect, rotation, integer);
+    if (hw_) core_state.restore();
+}
+
+void Video::draw(int w, int h, float aspect, unsigned rotation, bool integer) {
     // A GPU core may have left any state behind: set everything this draw depends on.
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);

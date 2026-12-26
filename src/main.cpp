@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "audio.h"
@@ -125,6 +126,12 @@ int main(int argc, char **argv) {
     core.on_rumble = [&](unsigned p, unsigned e, uint16_t s) { return input.rumble(p, e, s); };
 
     double fps = core.av.timing.fps > 0 ? core.av.timing.fps : 60;
+    uint64_t dump_at = 0;
+    std::string dump_path;
+    if (const char *d = std::getenv("ALIA_RETRO_DUMP"); d && std::strchr(d, ':')) {
+        dump_at = std::strtoull(d, nullptr, 10);
+        dump_path = std::strchr(d, ':') + 1;
+    }
     uint64_t last = SDL_GetTicksNS(), last_flush = last;
     double behind_ns = 0;
     bool running = true;
@@ -182,6 +189,11 @@ int main(int argc, char **argv) {
             core_ema = core_ema ? 0.9 * core_ema + 0.1 * ms : ms;
         }
         frames += runs;
+        if (dump_at && frames >= dump_at) {
+            std::fprintf(stderr, "dump: frame %llu to %s: %s\n", (unsigned long long)frames, dump_path.c_str(),
+                         video.dump_hw(dump_path.c_str()) ? "ok" : "failed");
+            dump_at = 0;
+        }
         st.frames += runs;
 
         // Nothing to run and a swap that doesn't wait (no vsync: a hidden window, some

@@ -23,12 +23,15 @@ public:
     // Draws the last picture into the window's w x h default framebuffer.
     void present(int w, int h, float aspect, unsigned rotation, bool integer = false);
 
+    // Debugging (ALIA_RETRO_DUMP=FRAME:FILE): a GPU core's last picture as a PPM.
+    bool dump_hw(const char *path);
     static uintptr_t hw_framebuffer();
     static retro_proc_address_t hw_proc_address(const char *sym);
 
     bool has_picture() const { return pic_w_ > 0; }
 
 private:
+    void draw(int w, int h, float aspect, unsigned rotation, bool integer);
     void ensure_texture(unsigned w, unsigned h, retro_pixel_format format);
 
     unsigned prog_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0;

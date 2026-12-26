@@ -18,6 +18,10 @@ It only uses what the Alia Pad platform offers every cart (see the devkit's
   sound are queued, and the playback rate is nudged by up to ±0.5% to hold it there, so
   the game keeps its own speed (60, 59.73, 50 Hz) on the handheld's 66 Hz screen.
   Every 10 s a `stats:` line goes to the log.
+- **GPU cores**: the core shares the window's GLES context. It gets it in GL's default state
+  and finds it as it left it after each frame (the front end's own draw saves and restores
+  what it touches), since some cores track GL state and never ask again. For debugging,
+  `ALIA_RETRO_DUMP=FRAME:FILE` writes the core's picture at that frame as a PPM.
 - **Sound**: SDL3 audio stream, 512-frame buffers, the "Game" role; SDL resamples the
   core's rate to 48 kHz.
 - **Gamepad**: SDL_Gamepad by position to the RetroPad (A right, B bottom, X top, Y left),
