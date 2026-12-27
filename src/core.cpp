@@ -187,7 +187,7 @@ bool Core::environment(unsigned cmd, void *data) {
         static_cast<retro_rumble_interface *>(data)->set_rumble_state = rumble_cb;
         return true;
     case RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES:
-        *static_cast<uint64_t *>(data) = (1 << RETRO_DEVICE_JOYPAD) | (1 << RETRO_DEVICE_ANALOG);
+        *static_cast<uint64_t *>(data) = (1 << RETRO_DEVICE_JOYPAD) | (1 << RETRO_DEVICE_ANALOG) | (1 << RETRO_DEVICE_POINTER);
         return true;
     case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
         *static_cast<int *>(data) = 3;  // video and audio both wanted

@@ -55,7 +55,46 @@ void Input::init() {
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) std::fprintf(stderr, "no gamepad support: %s\n", SDL_GetError());
 }
 
+void Input::touch(bool down, float x, float y) {
+    if (down && !touching_) tapped_ = true;
+    touching_ = down;
+    tx_ = x, ty_ = y;
+}
+
 void Input::event(const SDL_Event &e) {
+    switch (e.type) {
+    case SDL_EVENT_FINGER_DOWN:
+        if (touching_) return;  // one finger: the first one
+        finger_ = e.tfinger.fingerID;
+        touch(true, e.tfinger.x, e.tfinger.y);
+        return;
+    case SDL_EVENT_FINGER_MOTION:
+        if (touching_ && e.tfinger.fingerID == finger_) touch(true, e.tfinger.x, e.tfinger.y);
+        return;
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        if (touching_ && e.tfinger.fingerID == finger_) touch(false, e.tfinger.x, e.tfinger.y);
+        return;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_MOUSE_MOTION: {
+        // the mouse as a finger, on a PC (touches come as fingers already)
+        if (!keyboard_ || e.button.which == SDL_TOUCH_MOUSEID) return;
+        int w = 1, h = 1;
+        if (SDL_Window *win = SDL_GetWindowFromID(e.button.windowID)) SDL_GetWindowSize(win, &w, &h);
+        float x = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x) / w;
+        float y = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y) / h;
+        if (e.type == SDL_EVENT_MOUSE_MOTION) {
+            if (touching_) touch(true, x, y);
+            else tx_ = x, ty_ = y;
+        } else if (e.button.button == SDL_BUTTON_LEFT) {
+            touch(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN, x, y);
+        }
+        return;
+    }
+    default:
+        break;
+    }
     if (e.type == SDL_EVENT_GAMEPAD_ADDED && !pad_) {
         pad_ = SDL_OpenGamepad(e.gdevice.which);
         if (pad_) std::fprintf(stderr, "gamepad: %s\n", SDL_GetGamepadName(pad_));
@@ -89,6 +128,33 @@ void Input::poll() {
             if (keys[k.key]) b |= 1u << k.retro;
     }
     buttons_ = b;
+
+    // The touch in the picture's coordinates (-0x7fff..0x7fff), the turn undone: libretro
+    // turns a picture counter-clockwise, (cx, cy) in the game lands at (cy, 1 - cx) for 90.
+    offscreen_ = true;
+    float cx = 0, cy = 0;
+    for (auto &r : regions_) {
+        if (r.screen[2] <= 0 || r.screen[3] <= 0) continue;
+        float u = (tx_ - r.screen[0]) / r.screen[2], v = (ty_ - r.screen[1]) / r.screen[3];
+        if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+        float a = u, b = v;
+        switch (r.rotation & 3) {
+        case 1: a = 1 - v, b = u; break;
+        case 2: a = 1 - u, b = 1 - v; break;
+        case 3: a = v, b = 1 - u; break;
+        }
+        cx = r.picture[0] + a * r.picture[2], cy = r.picture[1] + b * r.picture[3];
+        offscreen_ = false;
+        break;
+    }
+    auto coord = [](float f) {
+        f = f < 0 ? 0 : f > 1 ? 1 : f;
+        return int16_t(f * 0xfffe - 0x7fff + (f >= 0.5f ? 0.5f : -0.5f));
+    };
+    px_ = coord(cx), py_ = coord(cy);
+    // a tap that came and went between two polls still counts, for this one
+    pressed_ = (touching_ || tapped_) && !offscreen_;
+    tapped_ = false;
 }
 
 int16_t Input::state(unsigned port, unsigned device, unsigned index, unsigned id) const {
@@ -105,6 +171,16 @@ int16_t Input::state(unsigned port, unsigned device, unsigned index, unsigned id
         }
         if (index <= RETRO_DEVICE_INDEX_ANALOG_RIGHT && id <= RETRO_DEVICE_ID_ANALOG_Y) return axes_[index][id];
         return 0;
+    case RETRO_DEVICE_POINTER:
+        if (index != 0) return 0;
+        switch (id) {
+        case RETRO_DEVICE_ID_POINTER_X: return offscreen_ ? -0x8000 : px_;
+        case RETRO_DEVICE_ID_POINTER_Y: return offscreen_ ? -0x8000 : py_;
+        case RETRO_DEVICE_ID_POINTER_PRESSED: return pressed_;
+        case RETRO_DEVICE_ID_POINTER_COUNT: return pressed_ ? 1 : 0;
+        case RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN: return offscreen_;
+        default: return 0;
+        }
     default:
         return 0;
     }

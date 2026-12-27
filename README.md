@@ -13,7 +13,9 @@ It only uses what the Alia Pad platform offers every cart (see the devkit's
 - **Picture**: software cores' frames go into a texture (RGB565, XRGB8888, 0RGB1555);
   GPU cores draw into an FBO. Filling the screen in the core's aspect ratio, with sharp
   bilinear filtering (crisp at any scale), or by whole numbers (`--scale integer`);
-  rotated games turned.
+  rotated games turned. `--layout ds-hybrid`: a picture of two DS screens stacked (melonDS
+  DS's top-bottom layout) shown as the top screen large and both small on the right, 16:9,
+  drawn by the GPU instead of composed by the core on the CPU.
 - **Timing**: the sound is the clock. A core frame runs whenever less than ~2.5 frames of
   sound are queued, and the playback rate is nudged by up to ±0.5% to hold it there, so
   the game keeps its own speed (60, 59.73, 50 Hz) on the handheld's 66 Hz screen.
@@ -27,6 +29,9 @@ It only uses what the Alia Pad platform offers every cart (see the devkit's
 - **Gamepad**: SDL_Gamepad by position to the RetroPad (A right, B bottom, X top, Y left),
   both sticks as analog, LT/RT as L2/R2, rumble through `SDL_RumbleGamepad`. Keyboard only
   outside a cart.
+- **Touch**: the touch screen (the mouse outside a cart) as libretro's pointer, in the
+  picture's coordinates: black bars and rotation taken off, and with `ds-hybrid` only the
+  small bottom screen is touchable. A quick tap between two frames still counts.
 - **Saves**: the game's save memory (SRAM, memory card) and RTC go through `alia/save.h`
   (atomic, two previous versions kept, the cart's quota) when they change, every 5 s and
   at exit.
@@ -42,7 +47,7 @@ make BOARD=1 SYSROOT=<alia-devkit>/sysroot/out/aarch64  # the handheld (devkit: 
 
 ```sh
 alia-retro --core gambatte_libretro.so [--system-dir BIOS] [--save-dir DIR] [--opt key=value]...
-           [--scale fit|integer] GAME
+           [--scale fit|integer] [--layout normal|ds-hybrid] GAME
 alia-retro-bench --core X_libretro.so [--frames N] [--warmup N] [--tap BUTTON@FRAME]... [--options] [--dump last.ppm] GAME
 ```
 

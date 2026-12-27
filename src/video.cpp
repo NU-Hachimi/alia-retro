@@ -254,27 +254,64 @@ void Video::draw(int w, int h, float aspect, unsigned rotation, bool integer) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
+    regions_.clear();
     if (!pic_w_) return;
 
-    // the picture's shape on screen: the core's aspect ratio, turned if the game is rotated
-    bool turned = rotation & 1;
-    float src_h = turned ? pic_w_ : pic_h_;
-    float a = aspect > 0 ? aspect : float(pic_w_) / pic_h_;
-    if (turned) a = 1 / a;
-    // As large as the screen allows at the game's aspect ratio (sharp bilinear keeps the
-    // pixels crisp at any scale); or, asked for, the largest whole-number scale of the height.
-    float dh = std::min<float>(h, w / a);
-    if (integer && std::floor(dh / src_h) >= 1) dh = std::floor(dh / src_h) * src_h;
-    float dw = std::round(dh * a);
-    dh = std::round(dh);
-    float x0 = (w - dw) / 2 / w * 2 - 1, x1 = -x0;
-    float y0 = (h - dh) / 2 / h * 2 - 1, y1 = -y0;
+    glUseProgram(prog_);
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glBindSampler(0, 0);
+    glUniform1i(u_tex_, 0);
+    glUniform2f(u_size_, tex_w_, tex_h_);
 
-    float u1 = float(pic_w_) / tex_w_, v1 = float(pic_h_) / tex_h_;
-    float vt = 0, vb = v1;  // texture v at the picture's top and bottom
-    if (hw_ && bottom_left_) std::swap(vt, vb);
+    float pw = pic_w_, ph = pic_h_;
+    if (layout_ == Layout::DsHybrid && pic_w_ * 3 == pic_h_ * 2) {
+        // Two DS screens stacked (the core's top-bottom layout, no gap): the top one large on
+        // the left, both small on the right, 1024x576 together (16:9). The core composing this
+        // itself costs ~4 ms a frame on the CPU; here it's three quads.
+        float ch = std::round(std::min<float>(h, w * 9.0f / 16)), cw = std::round(ch * 16 / 9);
+        float cx = std::round((w - cw) / 2), cy = std::round((h - ch) / 2);
+        float big = std::round(cw * 0.75f), small_h = std::round(ch / 3);
+        Rect top{0, 0, pw, ph / 2}, bottom{0, ph / 2, pw, ph / 2};
+        quad(w, h, {cx, cy, big, ch}, top, 0);
+        quad(w, h, {cx + big, cy, cw - big, small_h}, top, 0);
+        Rect touch{cx + big, cy + ch - small_h, cw - big, small_h};
+        quad(w, h, touch, bottom, 0);
+        regions_.push_back({{touch.x / w, touch.y / h, touch.w / w, touch.h / h}, {0, 0.5f, 1, 0.5f}});
+        view_[0] = cx / w, view_[1] = cy / h, view_[2] = cw / w, view_[3] = ch / h;
+    } else {
+        // the picture's shape on screen: the core's aspect ratio, turned if the game is rotated
+        bool turned = rotation & 1;
+        float src_h = turned ? pw : ph;
+        float a = aspect > 0 ? aspect : pw / ph;
+        if (turned) a = 1 / a;
+        // As large as the screen allows at the game's aspect ratio (sharp bilinear keeps the
+        // pixels crisp at any scale); or, asked for, the largest whole-number scale of the height.
+        float dh = std::min<float>(h, w / a);
+        if (integer && std::floor(dh / src_h) >= 1) dh = std::floor(dh / src_h) * src_h;
+        float dw = std::round(dh * a);
+        dh = std::round(dh);
+        Rect dst{(w - dw) / 2, (h - dh) / 2, dw, dh};
+        quad(w, h, dst, {0, 0, pw, ph}, rotation);
+        view_[0] = dst.x / w, view_[1] = dst.y / h, view_[2] = dw / w, view_[3] = dh / h;
+        regions_.push_back({{view_[0], view_[1], view_[2], view_[3]}, {0, 0, 1, 1}, rotation & 3});
+    }
+    glBindVertexArray(0);
+}
+
+void Video::quad(int w, int h, Rect dst, Rect src, unsigned rotation) {
+    bool turned = rotation & 1;
+    float x0 = dst.x / w * 2 - 1, x1 = (dst.x + dst.w) / w * 2 - 1;
+    float y1 = 1 - dst.y / h * 2, y0 = 1 - (dst.y + dst.h) / h * 2;  // GL's y goes up
+    float u0 = src.x / tex_w_, u1 = (src.x + src.w) / tex_w_;
+    float vt = src.y / tex_h_, vb = (src.y + src.h) / tex_h_;  // texture v at the picture's top and bottom
+    if (hw_ && bottom_left_) {  // a GPU core's picture is upside down, from the FBO's bottom
+        vt = (pic_h_ - src.y) / tex_h_, vb = (pic_h_ - src.y - src.h) / tex_h_;
+    }
     // corners: bottom-left, bottom-right, top-left, top-right (triangle strip)
-    float uv[4][2] = {{0, vb}, {u1, vb}, {0, vt}, {u1, vt}};
+    float uv[4][2] = {{u0, vb}, {u1, vb}, {u0, vt}, {u1, vt}};
     // libretro's rotation is counter-clockwise: rotate which texture corner lands where
     static const int order[4][4] = {{0, 1, 2, 3}, {2, 0, 3, 1}, {3, 2, 1, 0}, {1, 3, 0, 2}};
     const int *o = order[rotation & 3];
@@ -284,20 +321,10 @@ void Video::draw(int w, int h, float aspect, unsigned rotation, bool integer) {
         v[i * 4 + 0] = pos[i][0], v[i * 4 + 1] = pos[i][1];
         v[i * 4 + 2] = uv[o[i]][0], v[i * 4 + 3] = uv[o[i]][1];
     }
-
-    glUseProgram(prog_);
-    glBindVertexArray(vao_);
-    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v, v);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, tex_);
-    glBindSampler(0, 0);
-    glUniform1i(u_tex_, 0);
-    glUniform2f(u_size_, tex_w_, tex_h_);
-    // texture x lands on the screen's y when the game is turned
-    glUniform2f(u_scale_, (turned ? dh : dw) / pic_w_, (turned ? dw : dh) / pic_h_);
+    // screen pixels per picture pixel; texture x lands on the screen's y when the game is turned
+    glUniform2f(u_scale_, (turned ? dst.h : dst.w) / src.w, (turned ? dst.w : dst.h) / src.h);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindVertexArray(0);
 }
 
 }  // namespace retro

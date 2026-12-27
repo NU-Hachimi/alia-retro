@@ -1,6 +1,6 @@
 // alia-retro: runs one game with one libretro core, full screen.
 //   alia-retro --core X_libretro.so [--system-dir DIR] [--save-dir DIR] [--opt key=value]...
-//              [--scale fit|integer] [--windowed] GAME
+//              [--scale fit|integer] [--layout normal|ds-hybrid] [--windowed] GAME
 // In a cart (the handheld, or alia-runtime on a PC) everything else comes from the
 // platform: the window, the gamepad and its mapping, the sound, $ALIA_SAVE_DIR, and the
 // system's pause (SIGSTOP/SIGCONT) and exit (SIGTERM → SDL_EVENT_QUIT) (runtime.md).
@@ -38,6 +38,7 @@ int fail(const std::string &what) {
 
 int main(int argc, char **argv) {
     std::string so, game, save_dir;
+    bool ds_hybrid = false;  // --layout ds-hybrid: two stacked DS screens, the top one large
     bool integer = false;  // --scale integer: whole-number scale instead of filling the screen
     bool windowed = std::getenv("ALIA_CART_DIR") == nullptr;
     auto &core = retro::Core::get();
@@ -56,6 +57,11 @@ int main(int argc, char **argv) {
             std::string v = next();
             if (v != "fit" && v != "integer") return fail("--scale fit|integer");
             integer = v == "integer";
+        }
+        else if (a == "--layout") {
+            std::string v = next();
+            if (v != "normal" && v != "ds-hybrid") return fail("--layout normal|ds-hybrid");
+            ds_hybrid = v == "ds-hybrid";
         }
         else if (a == "--opt") {
             std::string kv = next();
@@ -96,6 +102,7 @@ int main(int argc, char **argv) {
     retro::Video video;
     std::string err = video.init();
     if (!err.empty()) return fail(err);
+    if (ds_hybrid) video.set_layout(retro::Video::Layout::DsHybrid);
 
     core.hw_framebuffer = retro::Video::hw_framebuffer;
     core.hw_proc_address = retro::Video::hw_proc_address;
@@ -203,6 +210,7 @@ int main(int argc, char **argv) {
         int w, h;
         SDL_GetWindowSizeInPixels(win, &w, &h);
         video.present(w, h, core.av.geometry.aspect_ratio, core.rotation, integer);
+        input.set_regions(video.regions());
         SDL_GL_SwapWindow(win);
         presents++;
         st.presents++;
