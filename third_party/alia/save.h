@@ -8,7 +8,7 @@
  * Saves live in $ALIA_SAVE_DIR (/save inside the cart sandbox), or the directory given
  * to alia_save_set_dir(). A write goes to a temp file, is fsynced, renamed over the
  * save and the directory is fsynced; the two previous versions stay as NAME.~1~ and
- * NAME.~2~. Writes that would take the directory over $ALIA_SAVE_QUOTA_KB fail with
+ * NAME.~2~ (alia_save_write_keep: fewer, for big replaceable things). Writes that would take the directory over $ALIA_SAVE_QUOTA_KB fail with
  * -ENOSPC. Names: [A-Za-z0-9][A-Za-z0-9._-]{0,63}, not ending in ".tmp".
  *
  * All functions return >= 0 on success, -errno on failure.
@@ -85,15 +85,18 @@ static inline long long alia_save_dir_usage_(void) {
     return total;
 }
 
-static inline int alia_save_write(const char* name, const void* data, size_t len) {
+/* keep: previous versions kept, 0..ALIA_SAVE_KEEP. */
+static inline int alia_save_write_keep(const char* name, const void* data, size_t len, int keep) {
     char cur[4200], tmp[4200], a[4200], b[4200];
     int r = alia_save_path_(cur, sizeof cur, name, 0);
     if (r) return r;
+    if (keep < 0) keep = 0;
+    if (keep > ALIA_SAVE_KEEP) keep = ALIA_SAVE_KEEP;
     const char* q = getenv("ALIA_SAVE_QUOTA_KB");
     if (q && q[0]) {
         long long quota = atoll(q) * 1024, used = alia_save_dir_usage_();
         struct stat st;
-        alia_save_path_(a, sizeof a, name, ALIA_SAVE_KEEP);
+        alia_save_path_(a, sizeof a, name, keep); /* the version this write drops */
         if (used < 0) return (int)used;
         if (stat(a, &st) == 0) used -= st.st_size;
         if (used + (long long)len > quota) return -ENOSPC;
@@ -122,13 +125,17 @@ static inline int alia_save_write(const char* name, const void* data, size_t len
         return r;
     }
     close(fd);
-    for (int v = ALIA_SAVE_KEEP; v > 0; v--) { /* ~1~ -> ~2~, current -> ~1~ */
+    for (int v = keep; v > 0; v--) { /* ~1~ -> ~2~, current -> ~1~ */
         alia_save_path_(a, sizeof a, name, v - 1);
         alia_save_path_(b, sizeof b, name, v);
         if (rename(a, b) && errno != ENOENT) return -errno;
     }
     if (rename(tmp, cur)) return -errno; /* before this, read() falls back to ~1~ */
     return alia_save_fsync_dir_();
+}
+
+static inline int alia_save_write(const char* name, const void* data, size_t len) {
+    return alia_save_write_keep(name, data, len, ALIA_SAVE_KEEP);
 }
 
 /* Size of the newest readable version, or -ENOENT. */

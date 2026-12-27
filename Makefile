@@ -21,9 +21,9 @@ endif
 CORE := src/core.cpp src/core.h
 all: $(OUT)/alia-retro $(OUT)/alia-retro-bench
 
-$(OUT)/alia-retro: src/main.cpp src/video.cpp src/audio.cpp src/input.cpp src/sram.cpp $(CORE) $(wildcard src/*.h)
+$(OUT)/alia-retro: src/main.cpp src/video.cpp src/audio.cpp src/input.cpp src/sram.cpp src/state.cpp $(CORE) $(wildcard src/*.h)
 	@mkdir -p $(OUT)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(filter %.cpp,$^) -lSDL3 -lGLESv2 $(LDLIBS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(filter %.cpp,$^) -lSDL3 -lGLESv2 -lz $(LDLIBS)
 
 $(OUT)/alia-retro-bench: src/bench.cpp src/hwctx.cpp $(CORE) src/hwctx.h
 	@mkdir -p $(OUT)

@@ -1,6 +1,6 @@
 // alia-retro: runs one game with one libretro core, full screen.
 //   alia-retro --core X_libretro.so [--system-dir DIR] [--save-dir DIR] [--opt key=value]...
-//              [--scale fit|integer] [--layout normal|ds-hybrid] [--windowed] GAME
+//              [--scale fit|integer] [--layout normal|ds-hybrid] [--no-resume] [--windowed] GAME
 // In a cart (the handheld, or alia-runtime on a PC) everything else comes from the
 // platform: the window, the gamepad and its mapping, the sound, $ALIA_SAVE_DIR, and the
 // system's pause (SIGSTOP/SIGCONT) and exit (SIGTERM → SDL_EVENT_QUIT) (runtime.md).
@@ -20,6 +20,7 @@
 #include "core.h"
 #include "input.h"
 #include "sram.h"
+#include "state.h"
 #include "video.h"
 
 namespace {
@@ -28,6 +29,11 @@ namespace {
 // write the saves. Our own handler: SDL only turns it into SDL_EVENT_QUIT in some setups.
 std::atomic<bool> quit_signal{false};
 void on_signal(int) { quit_signal = true; }
+
+// The system's quick menu: SIGRTMIN+1 saves a snapshot of the game, SIGRTMIN+2 loads it back
+// (alia-session's SaveState/LoadState). Done between two frames, the answer in a file.
+std::atomic<bool> save_request{false}, load_request{false};
+void on_state_signal(int sig) { (sig == SIGRTMIN + 1 ? save_request : load_request) = true; }
 
 int fail(const std::string &what) {
     std::fprintf(stderr, "alia-retro: %s\n", what.c_str());
@@ -41,6 +47,7 @@ int main(int argc, char **argv) {
     bool ds_hybrid = false;  // --layout ds-hybrid: two stacked DS screens, the top one large
     bool integer = false;  // --scale integer: whole-number scale instead of filling the screen
     bool windowed = std::getenv("ALIA_CART_DIR") == nullptr;
+    bool resume = true;  // --no-resume: start from the beginning, not where the player left off
     auto &core = retro::Core::get();
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -52,6 +59,7 @@ int main(int argc, char **argv) {
         else if (a == "--system-dir") core.system_dir = next();
         else if (a == "--save-dir") save_dir = next();
         else if (a == "--windowed") windowed = true;
+        else if (a == "--no-resume") resume = false;
         else if (a == "--fullscreen") windowed = false;
         else if (a == "--scale") {
             std::string v = next();
@@ -79,6 +87,11 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_signal;
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
+    struct sigaction sr {};
+    sr.sa_handler = on_state_signal;
+    sr.sa_flags = SA_RESTART;
+    sigaction(SIGRTMIN + 1, &sr, nullptr);
+    sigaction(SIGRTMIN + 2, &sr, nullptr);
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 
     const char *cart = std::getenv("ALIA_CART_ID");
@@ -123,6 +136,7 @@ int main(int argc, char **argv) {
     input.init();
     retro::Sram sram;
     sram.load(save_dir);
+    retro::set_state_dir(save_dir);
     retro::Audio audio;
     audio.open(core.av.timing.sample_rate);
 
@@ -151,6 +165,10 @@ int main(int argc, char **argv) {
     bool filled = false;  // the sound queue reached its target once, or 3 s went by
     bool dry = false;     // the queue ran empty (an underrun: counted once per gap)
     double core_ema = 0;  // ms per core frame, smoothed
+    // Where the player left off: some cores only take a snapshot once they've run a frame or
+    // a few (PPSSPP, mupen64plus), so try again after each frame for a couple of seconds.
+    bool resume_pending = resume && retro::state_exists("resume");
+    if (resume_pending) std::fprintf(stderr, "state: resuming where the player left off\n");
     while (running && !quit_signal) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -196,6 +214,19 @@ int main(int argc, char **argv) {
             core_ema = core_ema ? 0.9 * core_ema + 0.1 * ms : ms;
         }
         frames += runs;
+        if (resume_pending && runs) {
+            std::string why = retro::load_state("resume");
+            if (why.empty() || frames >= 120) {
+                resume_pending = false;
+                std::fprintf(stderr, "state: resume %s%s\n", why.empty() ? "ok" : "failed: ", why.c_str());
+            }
+        }
+        if (save_request.exchange(false))
+            retro::report_state("save", frames ? retro::save_state("state") : "the game hasn't started yet");
+        if (load_request.exchange(false)) {
+            resume_pending = false;  // the player's own snapshot wins
+            retro::report_state("load", retro::load_state("state"));
+        }
         if (dump_at && frames >= dump_at) {
             std::fprintf(stderr, "dump: frame %llu to %s: %s\n", (unsigned long long)frames, dump_path.c_str(),
                          video.dump_hw(dump_path.c_str()) ? "ok" : "failed");
@@ -233,6 +264,13 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "alia-retro: %llu frames in %.1f s (%.2f fps, game %.2f), %llu screen refreshes (%.2f Hz)\n",
                  (unsigned long long)frames, secs, frames / secs, fps, (unsigned long long)presents, presents / secs);
     sram.flush();
+    // Where the player left off. Not when the old one never loaded: that would lose it.
+    if (resume && frames && !resume_pending) {
+        uint64_t t0 = SDL_GetTicksNS();
+        std::string why = retro::save_state("resume");
+        std::fprintf(stderr, "state: resume saved %s%s (%.0f ms)\n", why.empty() ? "ok" : "failed: ", why.c_str(),
+                     (SDL_GetTicksNS() - t0) / 1e6);
+    }
     input.stop_rumble();
     audio.close();
     if (core.wants_hw && core.hw.context_destroy) core.hw.context_destroy();

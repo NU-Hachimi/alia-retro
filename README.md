@@ -6,7 +6,7 @@ with the GPU (PSP, N64) get a GLES context and an FBO.
 
 It only uses what the Alia Pad platform offers every cart (see the devkit's
 `docs/runtime.md` and `docs/platform.md`): SDL3, EGL/GLES 3, the system's gamepad mapping,
-`$ALIA_SAVE_DIR` and `alia/save.h`, SIGSTOP/SIGCONT for pause, SIGTERM for exit.
+`$ALIA_SAVE_DIR` and `alia/save.h`, SIGSTOP/SIGCONT for pause, SIGTERM for exit, and zlib.
 
 ## What it does
 
@@ -35,6 +35,13 @@ It only uses what the Alia Pad platform offers every cart (see the devkit's
 - **Saves**: the game's save memory (SRAM, memory card) and RTC go through `alia/save.h`
   (atomic, two previous versions kept, the cart's quota) when they change, every 5 s and
   at exit.
+- **Save states**: snapshots of the whole game (libretro's serialize), zlib-compressed, in
+  the save directory with no old versions kept. `resume` is where the player left off:
+  written at exit (after the SRAM) and loaded when the game starts again (retried for the
+  first ~120 frames, since some cores can only load once running; `--no-resume` starts
+  from the beginning). `state` is the player's own: SIGRTMIN+1 saves it, SIGRTMIN+2 loads
+  it, between two frames, and the answer ("save ok", "load failed: why") goes into
+  `$XDG_CACHE_HOME/alia-retro-state` for whoever sent the signal (the system's quick menu).
 
 ## Build
 
@@ -47,7 +54,7 @@ make BOARD=1 SYSROOT=<alia-devkit>/sysroot/out/aarch64  # the handheld (devkit: 
 
 ```sh
 alia-retro --core gambatte_libretro.so [--system-dir BIOS] [--save-dir DIR] [--opt key=value]...
-           [--scale fit|integer] [--layout normal|ds-hybrid] GAME
+           [--scale fit|integer] [--layout normal|ds-hybrid] [--no-resume] GAME
 alia-retro-bench --core X_libretro.so [--frames N] [--warmup N] [--tap BUTTON@FRAME]... [--options] [--dump last.ppm] GAME
 ```
 
